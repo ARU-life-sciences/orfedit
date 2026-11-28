@@ -52,6 +52,12 @@ enum Command {
         /// Arg, by a U-to-C edit. `inf`, the default: a stop is a stop
         #[arg(long, default_value_t = f64::INFINITY)]
         stop_edit_penalty: f64,
+        /// No stop is read through (--stop-edit-penalty) in a profile's
+        /// last this many columns, where it cannot be told from the gene's
+        /// own stop (0, the default: anywhere). Ferns' plastid genes want
+        /// 30; their mitochondrial genes do edit stops that close to the end
+        #[arg(long, default_value_t = 0)]
+        stop_edit_end_margin: usize,
         /// For a profile that says where its reference proteins are edited
         /// (a 21st `edit` column): the cost of a C-to-U edit at a column
         /// edited in them. Default: --edit-penalty
@@ -113,6 +119,11 @@ enum Command {
         /// atp6). Looks up to 300 codons upstream
         #[arg(long, value_delimiter = ',')]
         upstream_start: Vec<String>,
+        /// Genes (as --upstream-start) whose stop is made by a C-to-U edit:
+        /// a CAA/CAG/CGA right after the protein ends the gene, though a
+        /// literal stop follows it (fern plastid psbJ)
+        #[arg(long, value_delimiter = ',')]
+        edited_stop: Vec<String>,
     },
 }
 
@@ -196,6 +207,7 @@ fn main() -> Result<()> {
             edit_penalty,
             reverse_edit_penalty,
             stop_edit_penalty,
+            stop_edit_end_margin,
             known_edit_penalty,
             novel_edit_penalty,
             flank,
@@ -209,6 +221,7 @@ fn main() -> Result<()> {
             internal_stop_penalty,
             end_margin,
             upstream_start,
+            edited_stop,
         } => {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
 
@@ -242,6 +255,7 @@ fn main() -> Result<()> {
                 edit_penalty,
                 reverse_edit_penalty,
                 stop_edit_penalty,
+                stop_edit_end_margin,
                 known_edit_penalty,
                 novel_edit_penalty,
                 flank,
@@ -255,13 +269,15 @@ fn main() -> Result<()> {
                 internal_stop_penalty,
                 end_margin,
                 upstream_start: false,
+                edited_stop: false,
             };
             // the genes started at the most upstream ATG of their frame
-            let upstream_genes: Vec<String> = upstream_start.iter().map(|g| g.to_lowercase()).collect();
-            let upstream_for = |r: &ManifestRow| {
+            let listed = |genes: &[String]| -> Vec<String> { genes.iter().map(|g| g.to_lowercase()).collect() };
+            let (upstream_genes, edited_stop_genes) = (listed(&upstream_start), listed(&edited_stop));
+            let in_list = |genes: &[String], r: &ManifestRow| {
                 let name = r.gene.split('|').next().unwrap_or("").to_lowercase();
                 let stem = std::path::Path::new(&r.profile).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-                upstream_genes.iter().any(|g| *g == name || *g == stem)
+                genes.iter().any(|g| *g == name || *g == stem)
             };
 
             let group_vec: Vec<(&String, &Vec<&ManifestRow>)> = groups.iter().collect();
@@ -281,7 +297,11 @@ fn main() -> Result<()> {
                             Some(p) => p,
                             None => continue, // already warned above
                         };
-                        let row_params = ScanParams { upstream_start: upstream_for(r), ..params };
+                        let row_params = ScanParams {
+                            upstream_start: in_list(&upstream_genes, r),
+                            edited_stop: in_list(&edited_stop_genes, r),
+                            ..params
+                        };
                         match scan_gene(&idx, &r.contig, r.start, r.end, r.strand, profile, &row_params) {
                             Ok(outcome) => {
                                 // "changed" = editing was actually invoked, not "coordinates differ at

@@ -102,9 +102,31 @@ pub struct EditCosts {
     /// protein goes on matching beyond. Infinite for none: the alignment
     /// ends at the stop, or gets round it by frame changes.
     pub internal_stop: f64,
+    /// No stop is read through in a profile's last this many columns -
+    /// neither as a residue by a U->C edit (`u_to_c_stop`) nor as one
+    /// unknown (`internal_stop`) - nor stepped over to reach them (0:
+    /// anywhere). There a
+    /// read-through cannot be told from the gene's own stop: a profile
+    /// whose references run a residue or two past this species' end reads
+    /// its stop as Gln to match them, and the gene runs on to the next
+    /// stop. Held out by genus on 11 ferns' plastid genes, none of the 34
+    /// stops read through 0-30 columns from a profile's end was edited in
+    /// the RNA (the genes ran 2 to 35 codons too far), and from 30 columns
+    /// on they were (10 of 11 at 30-40); in their mitochondrial genes 15 of
+    /// 18 in the last 10 columns were - so poa sets 30, for plastid genes.
+    pub stop_end_margin: usize,
 }
 
 impl EditCosts {
+    /// These costs at profile column `col` of `n_cols` (`stop_end_margin`).
+    #[inline]
+    pub fn near_end(self, col: usize, n_cols: usize) -> Self {
+        if self.stop_end_margin > 0 && col + self.stop_end_margin >= n_cols {
+            EditCosts { u_to_c_stop: f64::INFINITY, internal_stop: f64::INFINITY, ..self }
+        } else {
+            self
+        }
+    }
     /// These costs at a profile column: `site` is whether the references
     /// are edited there (`Profile::edit_site`), `None` for a profile that
     /// does not say, which leaves the plain cost.
@@ -138,7 +160,7 @@ impl EditCosts {
 
 impl From<f64> for EditCosts {
     fn from(c_to_u: f64) -> Self {
-        EditCosts { c_to_u, u_to_c: f64::INFINITY, u_to_c_stop: f64::INFINITY, c_to_u_known: c_to_u, c_to_u_novel: c_to_u, internal_stop: f64::INFINITY }
+        EditCosts { c_to_u, u_to_c: f64::INFINITY, u_to_c_stop: f64::INFINITY, c_to_u_known: c_to_u, c_to_u_novel: c_to_u, internal_stop: f64::INFINITY, stop_end_margin: 0 }
     }
 }
 
@@ -257,15 +279,15 @@ mod tests {
         assert!(!costs.reverse());
         assert_eq!(costs.cost(2, 0, 0), 5.0);
         assert!(costs.cost(0, 0, 1).is_infinite() && costs.cost(0, 1, 0).is_infinite());
-        let both = EditCosts { c_to_u: 2.5, u_to_c: 8.0, u_to_c_stop: 3.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY };
+        let both = EditCosts { c_to_u: 2.5, u_to_c: 8.0, u_to_c_stop: 3.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY, stop_end_margin: 0 };
         assert!(both.reverse());
         assert_eq!(both.cost(1, 2, 0), 18.5);
         assert_eq!(both.cost(0, 0, 1), 3.0);
         // stops only: an ordinary reverse edit stays ruled out
-        let stops = EditCosts { c_to_u: 2.5, u_to_c: f64::INFINITY, u_to_c_stop: 3.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY };
+        let stops = EditCosts { c_to_u: 2.5, u_to_c: f64::INFINITY, u_to_c_stop: 3.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY, stop_end_margin: 0 };
         // a profile that says where its references are edited: one cost for a C->U at such a
         // column, another elsewhere; nothing else changes, and nothing at all without the say
-        let apart = EditCosts { c_to_u: 2.5, u_to_c: 8.0, u_to_c_stop: 3.0, c_to_u_known: 1.0, c_to_u_novel: 9.0, internal_stop: f64::INFINITY };
+        let apart = EditCosts { c_to_u: 2.5, u_to_c: 8.0, u_to_c_stop: 3.0, c_to_u_known: 1.0, c_to_u_novel: 9.0, internal_stop: f64::INFINITY, stop_end_margin: 0 };
         assert_eq!(apart.at(None).cost(1, 1, 0), 10.5);
         assert_eq!(apart.at(Some(true)).cost(1, 1, 0), 9.0);
         assert_eq!(apart.at(Some(false)).cost(1, 1, 0), 17.0);

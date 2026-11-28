@@ -111,6 +111,7 @@ impl ScanParams {
             c_to_u_known: self.known_edit_penalty.unwrap_or(self.edit_penalty),
             c_to_u_novel: self.novel_edit_penalty.unwrap_or(self.edit_penalty),
             internal_stop: self.internal_stop_penalty,
+            stop_end_margin: self.stop_edit_end_margin,
         }
     }
 }
@@ -198,6 +199,9 @@ pub struct ScanParams {
     /// none. Kept apart from `reverse_edit_penalty` because a stop inside
     /// a gene is far stronger evidence of an edit than any other T.
     pub stop_edit_penalty: f64,
+    /// No stop is read through in a profile's last this many columns
+    /// (`codon::EditCosts::stop_end_margin`); 0 for anywhere.
+    pub stop_edit_end_margin: usize,
     /// For a profile that says where its reference proteins are edited
     /// (its `edit` column): the cost of a C->U edit at a column edited in
     /// them, and at one that is not. `None` (the default) for
@@ -214,6 +218,14 @@ pub struct ScanParams {
     /// before the conserved part. Where there is no ATG upstream, the
     /// usual rule (`start_search`). See `move_start`.
     pub upstream_start: bool,
+    /// Where the protein ends one codon short of a literal stop, on a
+    /// CAA/CAG/CGA: that codon is the gene's stop, made by a C->U edit,
+    /// not its last residue (Gln/Arg) before the literal one. For a gene
+    /// whose stop a lineage makes by editing: fern plastid psbJ, whose
+    /// CGA the RNA reads as UGA in all five genera held out, where across
+    /// angiosperm, clubmoss and horsetail plastid genes the codon was kept
+    /// in all 229 such genes with RNA over it.
+    pub edited_stop: bool,
 }
 
 impl Default for ScanParams {
@@ -234,9 +246,11 @@ impl Default for ScanParams {
             end_margin: 0,
             reverse_edit_penalty: f64::INFINITY,
             stop_edit_penalty: f64::INFINITY,
+            stop_edit_end_margin: 0,
             known_edit_penalty: None,
             novel_edit_penalty: None,
             upstream_start: false,
+            edited_stop: false,
         }
     }
 }
@@ -575,7 +589,7 @@ pub fn scan_gene(
                 // (Gln/Arg, missing from the profile) and the literal stop
                 // the gene's.
                 let p = sense_end + 3;
-                if params.stop_search > 0 && literal_stop(p) {
+                if params.stop_search > 0 && literal_stop(p) && !params.edited_stop {
                     Some((p + 3, None))
                 } else {
                     Some((p, Some(hyp)))
@@ -1023,6 +1037,54 @@ mod tests {
         assert_eq!(out.protein, "MKQVF");
         assert_eq!((out.edits.len(), out.edits[0].genomic_pos, out.edits[0].reverse), (1, 14, true));
         assert_eq!((out.corrected_start, out.corrected_end), (3, 21));
+    }
+
+    #[test]
+    fn an_edited_stop_gene_ends_at_the_edit_made_stop_before_a_literal_one() {
+        // M K V W F, then CGA (Arg, or UGA by a C->U edit) and TAA
+        let profile = one_residue_profile(b"MKVWF");
+        let idx = fasta_with("ctg", "GGGATGAAAGTTTGGTTTCGATAAGGG");
+        let params = ScanParams { flank: 6, stop_search: 3, ..ScanParams::default() };
+        // the usual rule: CGA is the last residue, TAA the stop
+        let out = scan_gene(&idx, "ctg", 3, 18, '+', &profile, &params).unwrap();
+        assert_eq!((out.corrected_end, out.includes_stop), (24, true));
+        assert!(out.edits.iter().all(|e| e.resulting_aa != '*'));
+        // edited_stop: the gene ends at CGA, read as UGA
+        let params = ScanParams { edited_stop: true, ..params };
+        let out = scan_gene(&idx, "ctg", 3, 18, '+', &profile, &params).unwrap();
+        assert_eq!((out.corrected_end, out.includes_stop), (21, true));
+        assert_eq!(out.edits.iter().filter(|e| e.resulting_aa == '*').map(|e| e.genomic_pos).collect::<Vec<_>>(), vec![18]);
+    }
+
+    #[test]
+    fn no_stop_is_read_through_in_the_profiles_last_columns_with_an_end_margin() {
+        // the profile runs a residue past this gene: its last column wants
+        // Gln where the gene has its stop, TAA, and the next stop is two codons on
+        let profile = one_residue_profile(b"MKVWFMKVWFQ");
+        let gene = "ATGAAAGTTTGGTTTATGAAAGTTTGGTTTTAAGGGCCCTAGGGG";
+        let idx = fasta_with("ctg", &format!("GGG{gene}"));
+        let params = ScanParams { flank: 12, stop_search: 3, stop_edit_penalty: 2.5, ..ScanParams::default() };
+        // read through: TAA as Gln, and the gene runs on to TAG
+        let out = scan_gene(&idx, "ctg", 3, 33, '+', &profile, &params).unwrap();
+        assert_eq!(out.protein, "MKVWFMKVWFQ");
+        assert_eq!(out.corrected_end, 45);
+        // with the margin the gene ends at its own stop
+        let params = ScanParams { stop_edit_end_margin: 3, ..params };
+        let out = scan_gene(&idx, "ctg", 3, 33, '+', &profile, &params).unwrap();
+        assert!(!out.protein.contains('Q'), "{}", out.protein);
+        assert!(out.edits.iter().all(|e| !e.reverse));
+        assert!(out.includes_stop);
+        assert_eq!(out.corrected_end, 36);
+        // nor is it let through as a stop inside the gene, at any price
+        let params_stop = ScanParams { internal_stop_penalty: 20.0, ..params };
+        let out = scan_gene(&idx, "ctg", 3, 33, '+', &profile, &params_stop).unwrap();
+        assert_eq!((out.corrected_end, out.n_internal_stops), (36, 0));
+        // a stop further from the end is still read through
+        let profile = one_residue_profile(b"MKVWFMKVWFQMKVWFMKVWF");
+        let gene = "ATGAAAGTTTGGTTTATGAAAGTTTGGTTTTAAATGAAAGTTTGGTTTATGAAAGTTTGGTTTTAG";
+        let idx = fasta_with("ctg", &format!("GGG{gene}GGG"));
+        let out = scan_gene(&idx, "ctg", 3, 66, '+', &profile, &params).unwrap();
+        assert_eq!(out.protein, "MKVWFMKVWFQMKVWFMKVWF");
     }
 
     #[test]

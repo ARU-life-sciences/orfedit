@@ -51,7 +51,7 @@ pub struct AlignResult {
 /// readings first, so that without reverse editing - and on a tie with it -
 /// the result is what it always was.
 fn best_hypothesis_score(profile: &Profile, col: usize, codon: [u8; 3], edit_penalty: EditCosts) -> (f64, u8, u8, u8) {
-    let edit_penalty = edit_penalty.at(profile.edit_site(col));
+    let edit_penalty = edit_penalty.at(profile.edit_site(col)).near_end(col, profile.len());
     let mut best = (NEG_INF, b'X', 0u8, 0u8);
     for h in codon_hypotheses(codon) {
         let s = profile.score(col, h.aa) - edit_penalty.cost(h.n_edits, 0, 0);
@@ -125,7 +125,7 @@ fn hypothesis_score_table(profile: &Profile, edit_penalty: EditCosts) -> Vec<f64
     let stop_class = stop_classes();
     let mut table = Vec::with_capacity(profile.len() * N_CODON_CLASSES);
     for (i, col) in profile.columns.iter().enumerate() {
-        let edit_penalty = edit_penalty.at(profile.edit_site(i));
+        let edit_penalty = edit_penalty.at(profile.edit_site(i)).near_end(i, profile.len());
         for (class, (forward, backward)) in hyps.iter().enumerate() {
             let mut best = NEG_INF;
             let readings = forward.iter().chain(backward.iter().filter(|_| reverse));
@@ -182,6 +182,31 @@ fn inserted_stop_costs(costs: EditCosts) -> [f64; N_CODON_CLASSES] {
 }
 
 /// Which codon classes are a literal stop.
+/// `inserted_stop_costs` by profile row: from row `near_from` on (the
+/// profile's last `EditCosts::stop_end_margin` columns) no stop is stepped
+/// over at any price.
+struct InsertedStops {
+    far: [f64; N_CODON_CLASSES],
+    near: [f64; N_CODON_CLASSES],
+    near_from: usize,
+}
+
+impl InsertedStops {
+    fn new(costs: EditCosts, n_cols: usize) -> Self {
+        let near_from = if costs.stop_end_margin > 0 { n_cols.saturating_sub(costs.stop_end_margin) } else { usize::MAX };
+        InsertedStops {
+            far: inserted_stop_costs(costs),
+            near: inserted_stop_costs(EditCosts { u_to_c_stop: f64::INFINITY, ..costs }),
+            near_from,
+        }
+    }
+    /// The costs for an insertion at profile row `i` (`i` columns aligned).
+    #[inline]
+    fn row(&self, i: usize) -> &[f64; N_CODON_CLASSES] {
+        if i >= self.near_from { &self.near } else { &self.far }
+    }
+}
+
 fn stop_classes() -> [bool; N_CODON_CLASSES] {
     const REP: [u8; 5] = *b"ACGTN";
     std::array::from_fn(|c| crate::codon::translate_codon([REP[c / 25], REP[(c / 5) % 5], REP[c % 5]]) == crate::codon::STOP)
@@ -248,7 +273,7 @@ pub fn align(
 
             // Ex[i][j]: consume a genome codon, profile index stays i - not
             // a stop codon, unless stops are read through (inserted_stop_costs).
-            let ins = if crate::codon::translate_codon(codons[j - 1]) == crate::codon::STOP { edit_penalty.u_to_c_stop } else { 0.0 };
+            let ins = if crate::codon::translate_codon(codons[j - 1]) == crate::codon::STOP { edit_penalty.near_end(i, l).u_to_c_stop } else { 0.0 };
             let open = mat_m[idx(i, j - 1)] - gap_open - ins;
             let ext = mat_ex[idx(i, j - 1)] - gap_extend - ins;
             if open >= ext {
@@ -553,7 +578,7 @@ fn locate(
     gap_extend: f64,
     frameshift_penalty: f64,
     any_frame: bool,
-    ins_cost: &[f64; N_CODON_CLASSES],
+    ins_cost: &InsertedStops,
 ) -> Located {
     let w = n + 1;
     assert!(w < u32::MAX as usize, "sequence too long");
@@ -617,8 +642,10 @@ fn locate(
                 let (bm, bex) = (&b.m[1..][..l], &b.ex[1..][..l]);
                 let (bom, boex) = (&b.om[1..][..l], &b.oex[1..][..l]);
                 let (cex, coex) = (&mut c.ex[1..][..l], &mut c.oex[1..][..l]);
-                let ins = ins_cost[class];
+                let (ins_far, ins_near) = (ins_cost.far[class], ins_cost.near[class]);
                 for i in 0..l {
+                    // (slot i is profile row i + 1)
+                    let ins = if i + 1 >= ins_cost.near_from { ins_near } else { ins_far };
                     let open = bm[i] - gap_open - ins;
                     let ext = bex[i] - gap_extend - ins;
                     if open >= ext {
@@ -702,7 +729,7 @@ fn align_nt_impl(
         return NtAlignResult { score: 0.0, columns: vec![], sense_span: None, frameshifts: vec![] };
     }
     let hyp_table = hypothesis_score_table(profile, edit_penalty);
-    let ins_cost = inserted_stop_costs(edit_penalty);
+    let ins_cost = InsertedStops::new(edit_penalty, l);
     let classes = codon_classes(sense_seq);
     let located = if (l + 1).saturating_mul(n + 1) >= two_pass_min_cells {
         Some(locate(l, n, &hyp_table, &classes, gap_open, gap_extend, frameshift_penalty, any_frame, &ins_cost))
@@ -740,6 +767,7 @@ fn align_nt_impl(
 
     for i in 1..=l {
         let hyp_row = &hyp_table[(i - 1) * N_CODON_CLASSES..i * N_CODON_CLASSES];
+        let ins_row = ins_cost.row(i);
         let ptr_row = &mut ptrs[i * w..(i + 1) * w];
         for p in 0..w {
             let mut cell = 0u8;
@@ -764,7 +792,7 @@ fn align_nt_impl(
             cur_ex[p] = NEG_INF;
             let mut ex_ptr = 0u8;
             if p >= 3 {
-                let ins = ins_cost[classes[p] as usize];
+                let ins = ins_row[classes[p] as usize];
                 let open = cur_m[p - 3] - gap_open - ins;
                 let ext = cur_ex[p - 3] - gap_extend - ins;
                 if open >= ext {
@@ -900,7 +928,7 @@ pub fn align_nt_frame0_score(
         return 0.0;
     }
     let hyp_table = hypothesis_score_table(profile, edit_penalty);
-    let ins_cost = inserted_stop_costs(edit_penalty);
+    let ins_cost = InsertedStops::new(edit_penalty, profile.len());
     let classes = codon_classes(sense_seq);
     locate(profile.len(), sense_seq.len(), &hyp_table, &classes, gap_open, gap_extend, frameshift_penalty, false, &ins_cost).score
 }
@@ -964,7 +992,7 @@ fn align_nt_from_reference(
             // Ex[i][p]: an extra genome codon ending at p, or a frameshift.
             cur_ex[p] = NEG_INF;
             if p >= 3 {
-                let ins = if crate::codon::translate_codon(codon_at(p)) == crate::codon::STOP { edit_penalty.u_to_c_stop } else { 0.0 };
+                let ins = if crate::codon::translate_codon(codon_at(p)) == crate::codon::STOP { edit_penalty.near_end(i, l).u_to_c_stop } else { 0.0 };
                 let open = cur_m[p - 3] - gap_open - ins;
                 let ext = cur_ex[p - 3] - gap_extend - ins;
                 if open >= ext {
@@ -1325,7 +1353,7 @@ mod tests {
         let r = align_nt(&profile, b"ATGGTTTGGTTTGAAGGACCCAAAAAAAAAAAATAG", 8.0, 1.0, 2.5, f64::INFINITY);
         assert_eq!(r.sense_span, Some((0, 33)));
         // and so is a stop where stops are read through, at that cost
-        let costs = EditCosts { c_to_u: 2.5, u_to_c: f64::INFINITY, u_to_c_stop: 2.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY };
+        let costs = EditCosts { c_to_u: 2.5, u_to_c: f64::INFINITY, u_to_c_stop: 2.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY, stop_end_margin: 0 };
         let r = align_nt(&profile, seq, 8.0, 1.0, costs, f64::INFINITY);
         assert_eq!(r.sense_span, Some((0, 33)));
         // before the gene's first column a stop is only sequence that is not the gene
@@ -1388,7 +1416,7 @@ mod tests {
     fn reverse_editing_dp_matches_the_reference_implementation() {
         // the score table and the per-codon enumeration must agree with
         // U->C readings in play too, in one pass and in two
-        let costs = EditCosts { c_to_u: 2.5, u_to_c: 3.0, u_to_c_stop: 2.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY };
+        let costs = EditCosts { c_to_u: 2.5, u_to_c: 3.0, u_to_c_stop: 2.0, c_to_u_known: 2.5, c_to_u_novel: 2.5, internal_stop: f64::INFINITY, stop_end_margin: 0 };
         let mut rng = Lcg(11);
         let mut n_rev = 0;
         for trial in 0..200 {
